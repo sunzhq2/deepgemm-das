@@ -130,33 +130,176 @@ inline __device__ __forceinline__ float fp32_mov_dpp(const float value) {
     return data.fp32;
 }
 
+__device__ __forceinline__ float fast_relu_f32(float x) {
+    #if defined(__gfx938__)
+    float out;
+    asm("v_max_f32 %0, 0.0, %1" : "=v"(out) : "v"(x));
+    return out;
+    #else
+    return fmaxf(x, 0.f);
+    #endif
+}
+
 // Shared 16-token MLS scoring for regular and packed pages.
+// Uses interleaved K-outer MMACs (zero RAW stalls), single-instruction v_max_f32 ReLU,
+// mul-first / fma-rest accumulation, and pure-register DPP reduction (zero ds_bpermute / LDS).
 template<int HeadTiles, bool E4M3 = true>
 __device__ __forceinline__ void score_fp8_mls_fragments(
     const f8x16_t (&q)[HeadTiles][2], const f8x16_t (&k)[2],
     const float* weights, fp32x4& scores) {
     fp32x4 accumulators[HeadTiles] = {};
     #pragma unroll
-    for (int h = 0; h < HeadTiles; ++h) {
+    for (int d = 0; d < 2; ++d) {
         #pragma unroll
-        for (int d = 0; d < 2; ++d) {
+        for (int h = 0; h < HeadTiles; ++h) {
             builtin_fp8_mmac_mls<E4M3>(q[h][d].front, k[d].front, accumulators[h]);
+        }
+        #pragma unroll
+        for (int h = 0; h < HeadTiles; ++h) {
             builtin_fp8_mmac_mls<E4M3>(q[h][d].rear, k[d].rear, accumulators[h]);
         }
     }
     #pragma unroll
-    for (int h = 0; h < HeadTiles; ++h) {
+    for (int c = 0; c < 4; ++c) {
+        scores[c] = fast_relu_f32(accumulators[0][c]) * weights[0];
+    }
+    #pragma unroll
+    for (int h = 1; h < HeadTiles; ++h) {
         #pragma unroll
-        for (int c = 0; c < 4; ++c)
-            scores[c] += fmaxf(accumulators[h][c], 0.f) * weights[h];
+        for (int c = 0; c < 4; ++c) {
+            scores[c] = fmaf(fast_relu_f32(accumulators[h][c]), weights[h], scores[c]);
+        }
     }
     #pragma unroll
     for (int c = 0; c < 4; ++c) {
         float value = scores[c];
         value += fp32_mov_dpp<0xb1>(value);
         value += fp32_mov_dpp<0x4e>(value);
-        value += __shfl_xor(value, 4, 16);
-        scores[c] = value + fp32_mov_dpp<0x128>(value);
+        value += fp32_mov_dpp<0x104>(value);
+        scores[c] = value + fp32_mov_dpp<0x108>(value);
+    }
+}
+
+template <int I, int N, typename Fn>
+__device__ __forceinline__ void paged_mqa_static_for(Fn&& fn) {
+    if constexpr (I < N) {
+        fn(std::integral_constant<int, I>{});
+        paged_mqa_static_for<I + 1, N>(fn);
+    }
+}
+
+// 4-to-1 Butterfly Reduce-Scatter with subtile-indexed quad routing (St in 0..3):
+// Each 16-lane group (tg = lane / 16) holds 4 tokens (tg*4 + 0..3) across 16 heads (l16 = lane % 16).
+// Subtile St places its 16-head sum into quad St (l16 = St*4 + c, c in 0..3), so across 4 subtiles
+// all 64 lanes hold 64 unique tokens in 1 VGPR per row: tok_idx = ((lane & 12) << 2) | ((lane >> 4) << 2) | (lane & 3).
+template <int St>
+__device__ __forceinline__ float reduce16_butterfly_scatter(const fp32x4& s, bool odd, bool hi2) {
+    const float a01 = odd ? s[1] : s[0];
+    const float b01 = odd ? s[0] : s[1];
+    const float e01 = a01 + fp32_mov_dpp<0xb1>(b01);
+
+    const float a23 = odd ? s[3] : s[2];
+    const float b23 = odd ? s[2] : s[3];
+    const float e23 = a23 + fp32_mov_dpp<0xb1>(b23);
+
+    const float a = hi2 ? e23 : e01;
+    const float b = hi2 ? e01 : e23;
+    float v = a + fp32_mov_dpp<0x4e>(b);
+    if constexpr (St == 0) {
+        v += fp32_mov_dpp<0x104>(v);
+        v += fp32_mov_dpp<0x108>(v);
+    } else if constexpr (St == 1) {
+        v += fp32_mov_dpp<0x108>(v);
+        v += fp32_mov_dpp<0x114>(v);
+    } else if constexpr (St == 2) {
+        v += fp32_mov_dpp<0x118>(v);
+        v += fp32_mov_dpp<0x104>(v);
+    } else {
+        v += fp32_mov_dpp<0x114>(v);
+        v += fp32_mov_dpp<0x118>(v);
+    }
+    return v;
+}
+
+template <int HeadTiles, int St, bool E4M3 = true>
+__device__ __forceinline__ float score_fp8_mls_single_scatter(
+    const f8x16_t (&q)[HeadTiles][2], const f8x16_t (&k)[2],
+    const float* weights, bool odd, bool hi2) {
+    fp32x4 acc[HeadTiles] = {};
+    #pragma unroll
+    for (int d = 0; d < 2; ++d) {
+        #pragma unroll
+        for (int h = 0; h < HeadTiles; ++h) {
+            builtin_fp8_mmac_mls<E4M3>(q[h][d].front, k[d].front, acc[h]);
+        }
+        #pragma unroll
+        for (int h = 0; h < HeadTiles; ++h) {
+            builtin_fp8_mmac_mls<E4M3>(q[h][d].rear, k[d].rear, acc[h]);
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        acc[0][c] = fast_relu_f32(acc[0][c]) * weights[0];
+    }
+    #pragma unroll
+    for (int h = 1; h < HeadTiles; ++h) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            acc[0][c] = fmaf(fast_relu_f32(acc[h][c]), weights[h], acc[0][c]);
+        }
+    }
+    return reduce16_butterfly_scatter<St>(acc[0], odd, hi2);
+}
+
+// Load Rows x head_tiles Q fragments into registers while strictly reusing 8 KiB LDS.
+// Clamps row indices to [0, total_rows - 1] so tail groups can safely share the same path.
+template <int Heads, int Rows>
+__device__ __forceinline__ void load_q_rows_8k_lds(
+    const uint8_t* q_base, const float* weights_base, int row_base, int total_rows,
+    uint8_t* lds, f8x16_t (&q)[Rows][(Heads + 15) / 16][2], float (&weights)[Rows][(Heads + 15) / 16]) {
+    constexpr int head_tiles = (Heads + 15) / 16;
+    constexpr int q_tile_bytes = 16 * 128;
+    constexpr int rows_per_round = 4 / head_tiles;
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+
+    #pragma unroll
+    for (int row = 0; row < Rows; ++row) {
+        const int r_idx = (row_base + row < total_rows) ? (row_base + row) : (total_rows - 1);
+        #pragma unroll
+        for (int h = 0; h < head_tiles; ++h) {
+            const int head = h * 16 + (lane & 15);
+            weights[row][h] = head < Heads ? weights_base[int64_t(r_idx) * Heads + head] : 0.f;
+        }
+    }
+
+    #pragma unroll
+    for (int r0 = 0; r0 < Rows; r0 += rows_per_round) {
+        constexpr int batch_rows = rows_per_round;
+        const int active_rows = (r0 + batch_rows <= Rows) ? batch_rows : (Rows - r0);
+        if (wave < active_rows * head_tiles) {
+            const int local_r = wave / head_tiles;
+            const int h = wave - local_r * head_tiles;
+            const int r_idx = (row_base + r0 + local_r < total_rows) ? (row_base + r0 + local_r) : (total_rows - 1);
+            const auto* payload = q_base + int64_t(r_idx) * Heads * 128 + h * q_tile_bytes;
+            matrix_load_128x16_b8_t(lds + wave * q_tile_bytes,
+                                    make_mls_128x16_b8_srsrc(payload, 128, Heads == 8 ? 8u : 0u));
+        }
+        PAGED_MQA_FP8_WAIT_VMCNT_0();
+        PAGED_MQA_FP8_CTA_BARRIER();
+        #pragma unroll
+        for (int local_r = 0; local_r < batch_rows; ++local_r) {
+            if (r0 + local_r < Rows) {
+                #pragma unroll
+                for (int h = 0; h < head_tiles; ++h) {
+                    auto* q_tile = lds + (local_r * head_tiles + h) * q_tile_bytes;
+                    *reinterpret_cast<v4i*>(&q[r0 + local_r][h][0]) = ds_read_matrix_trans_b8(q_tile);
+                    *reinterpret_cast<v4i*>(&q[r0 + local_r][h][1]) = ds_read_matrix_trans_b8(q_tile + 1024);
+                }
+            }
+        }
+        PAGED_MQA_FP8_WAIT_LGKMCNT_0();
+        PAGED_MQA_FP8_CTA_BARRIER();
     }
 }
 

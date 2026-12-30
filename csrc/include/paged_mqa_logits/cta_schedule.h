@@ -28,6 +28,14 @@ inline constexpr int paged_mqa_ctas_per_cu(PagedMqaCtaKind kind, bool gfx938, in
     case PagedMqaCtaKind::dense_fp8_kv:
         return heads == 64 ? 4 : 8;
     case PagedMqaCtaKind::dense_fp8:
+        // 8 KiB packed MLS (queries == 1) fits 8 CTAs/CU; 3-row group MLS (queries == 3)
+        // fits 7 CTAs/CU for H=32 (~96 VGPR) and 8 CTAs/CU for H<=16; legacy 9216 B LDS fits 7.
+        if (queries == 1) {
+            return 8;
+        }
+        if (queries == 3) {
+            return heads == 32 ? 7 : 8;
+        }
         return 7;
     case PagedMqaCtaKind::tiled_b16:
         return heads <= 16 ? (gfx938 ? 6 : 7) : heads == 32 ? 5 : 6;
@@ -38,10 +46,11 @@ inline constexpr int paged_mqa_ctas_per_cu(PagedMqaCtaKind kind, bool gfx938, in
     case PagedMqaCtaKind::tiled_fp8:
         return heads == 64 || (heads == 32 && queries == 4) ? 4 : 8;
     case PagedMqaCtaKind::tiled_fp8_mls:
-        if (((heads + 15) / 16) * queries > 4) {
+        // Match gfx938 physical VGPR residency steps (192 KiB/SIMD) to avoid 64-CU wave quantization.
+        if (heads == 64 || (heads == 32 && queries == 4)) {
             return 4;
         }
-        return queries == 4 ? 8 : 6;
+        return heads == 32 ? 7 : 8;
     case PagedMqaCtaKind::dense_fp4:
     case PagedMqaCtaKind::sparse_fp4:
     case PagedMqaCtaKind::sparse_fp8:
