@@ -290,6 +290,15 @@ __device__ __forceinline__ uint16_t bf16_bits(float value) {
     return static_cast<uint16_t>(converted.bits >> 16);
 }
 
+__device__ __forceinline__ uint32_t cvt_pk_bf16_f32_pair(float lo, float hi) {
+#if defined(__gfx938__)
+    return __builtin_hcu_cvt_pk_bf16_f32(lo, hi, false);
+#else
+    return static_cast<uint32_t>(bf16_bits(lo)) |
+           (static_cast<uint32_t>(bf16_bits(hi)) << 16);
+#endif
+}
+
 // Direct accumulator-owner stores; lanes 0/16/32/48 share one row.
 template <int kActiveM>
 __device__ __forceinline__ void pair32_writeback_bf16(
@@ -309,32 +318,28 @@ __device__ __forceinline__ void pair32_writeback_bf16(
     output_resource[1] |= (1u << 30) | ((stride & 0x3fffu) << 16);
     // Retain a 64-bit store fallback for extreme row strides.
     const bool use_buffer = static_cast<uint64_t>(kBlockM) * stride <= 0xffffffffull;
-    float weight_scales[8];
-    #pragma unroll
-    for (int column = 0; column < 8; ++column) {
-        weight_scales[column] = scales[kBlockM + local_col + column];
-    }
+    const float4 ws0 = *reinterpret_cast<const float4*>(scales + kBlockM + local_col);
+    const float4 ws1 = *reinterpret_cast<const float4*>(scales + kBlockM + local_col + 4);
+    const float weight_scales[8] = {ws0.x, ws0.y, ws0.z, ws0.w, ws1.x, ws1.y, ws1.z, ws1.w};
     #pragma unroll
     for (int subtile = 0; subtile < kActiveM; ++subtile) {
         const int local_row = subtile * 16 + row_in_tile;
         if (local_row < valid_rows) {
             const float row_scale = scales[local_row];
-            bf16x8 result;
+            uint32x4 packed;
             #pragma unroll
             for (int column = 0; column < 4; ++column) {
-                result[column * 2] = bf16_bits(
-                    static_cast<float>(accumulators[subtile][0][column]) * row_scale * weight_scales[column * 2]);
-                result[column * 2 + 1] = bf16_bits(
-                    static_cast<float>(accumulators[subtile][1][column]) * row_scale * weight_scales[column * 2 + 1]);
+                const float v0 = static_cast<float>(accumulators[subtile][0][column]) * row_scale * weight_scales[column * 2];
+                const float v1 = static_cast<float>(accumulators[subtile][1][column]) * row_scale * weight_scales[column * 2 + 1];
+                packed[column] = cvt_pk_bf16_f32_pair(v0, v1);
             }
             if (use_buffer) {
                 const uint32_t offset = static_cast<uint32_t>(local_row) * stride + local_col * sizeof(uint16_t);
-                const uint32x4 packed = __builtin_bit_cast(uint32x4, result);
                 asm volatile("buffer_store_dwordx4 %0,%1,%2,0 offen\n"
                     :: "v"(packed), "v"(offset), "s"(output_resource) : "memory");
             } else {
-                *reinterpret_cast<bf16x8*>(params.output + tile_base +
-                    static_cast<int64_t>(local_row) * params.size_n + local_col) = result;
+                *reinterpret_cast<uint32x4*>(params.output + tile_base +
+                    static_cast<int64_t>(local_row) * params.size_n + local_col) = packed;
             }
         }
     }

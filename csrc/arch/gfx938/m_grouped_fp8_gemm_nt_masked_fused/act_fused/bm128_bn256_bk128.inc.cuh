@@ -302,6 +302,14 @@ __device__ __forceinline__ int output_column(int col_base,int tile_col,int gemm_
 __device__ __forceinline__ float from_bf16_bits(uint16_t bits) {
     return __builtin_bit_cast(float, static_cast<uint32_t>(bits)<<16);
 }
+__device__ __forceinline__ uint32_t cvt_pk_bf16_f32_pair(float lo, float hi) {
+#if defined(__gfx938__)
+    return __builtin_hcu_cvt_pk_bf16_f32(lo, hi, false);
+#else
+    return static_cast<uint32_t>(bf16_bits(lo)) |
+           (static_cast<uint32_t>(bf16_bits(hi)) << 16);
+#endif
+}
 
 template <typename Activation, int kActiveM>
 __device__ __forceinline__ void consumer_body(
@@ -406,15 +414,13 @@ __device__ __forceinline__ void consumer_body(
     const uint32_t output_lane_offset = static_cast<uint32_t>(row_in_tile) * output_byte_stride +
         static_cast<uint32_t>(output_local_col) * sizeof(uint16_t);
     const uint32_t output_m16_step = 16u * output_byte_stride;
-    float weight_scales[8];
-    #pragma unroll
-    for (int column = 0; column < 8; ++column) {
-        weight_scales[column] = scales[kBlockM + local_col + column];
-    }
+    const float4 ws0 = *reinterpret_cast<const float4*>(scales + kBlockM + local_col);
+    const float4 ws1 = *reinterpret_cast<const float4*>(scales + kBlockM + local_col + 4);
+    const float weight_scales[8] = {ws0.x, ws0.y, ws0.z, ws0.w, ws1.x, ws1.y, ws1.z, ws1.w};
     if constexpr (Activation::kGated) {
-    float row_scales[kMSubtiles]{};
+    float row_scales[kActiveM]{};
     #pragma unroll
-    for (int subtile = 0; subtile < kMSubtiles; ++subtile) {
+    for (int subtile = 0; subtile < kActiveM; ++subtile) {
         const int local_row = subtile * 16 + row_in_tile;
         if (local_row < valid_rows) row_scales[subtile] = scales[local_row];
     }
@@ -425,26 +431,23 @@ __device__ __forceinline__ void consumer_body(
     constexpr int half_tile = kBlockN / 2;
     const int half_col = local_col % half_tile;
     auto* up_tiles = reinterpret_cast<uint16_t*>(shared);
-    bf16x8 gate_tiles[kMSubtiles]{};
+    bf16x8 gate_tiles[kActiveM]{};
     #pragma unroll
-    for (int subtile = 0; subtile < kMSubtiles; ++subtile) {
+    for (int subtile = 0; subtile < kActiveM; ++subtile) {
         const int local_row = subtile * 16 + row_in_tile;
         if (local_row < valid_rows) {
             const float row_scale = row_scales[subtile];
-            bf16x8 result;
+            uint32x4 packed_res;
             #pragma unroll
             for (int column = 0; column < 4; ++column) {
-                result[column * 2] = bf16_bits(
-                    accumulators[subtile][0][column] *
-                    row_scale * weight_scales[column * 2]);
-                result[column * 2 + 1] = bf16_bits(
-                    accumulators[subtile][1][column] *
-                    row_scale * weight_scales[column * 2 + 1]);
+                const float v0 = accumulators[subtile][0][column] * row_scale * weight_scales[column * 2];
+                const float v1 = accumulators[subtile][1][column] * row_scale * weight_scales[column * 2 + 1];
+                packed_res[column] = cvt_pk_bf16_f32_pair(v0, v1);
             }
             if (local_col < half_tile) {
-                gate_tiles[subtile] = result;
+                gate_tiles[subtile] = __builtin_bit_cast(bf16x8, packed_res);
             } else {
-                *reinterpret_cast<bf16x8*>(up_tiles + local_row * half_tile + half_col) = result;
+                *reinterpret_cast<uint32x4*>(up_tiles + local_row * half_tile + half_col) = packed_res;
             }
         }
     }
@@ -452,23 +455,24 @@ __device__ __forceinline__ void consumer_body(
     block_barrier();
     if (local_col < half_tile) {
         #pragma unroll
-        for (int subtile = 0; subtile < kMSubtiles; ++subtile) {
+        for (int subtile = 0; subtile < kActiveM; ++subtile) {
             const int local_row = subtile * 16 + row_in_tile;
             if (local_row < valid_rows) {
                 const auto up = *reinterpret_cast<const bf16x8*>(up_tiles + local_row * half_tile + half_col);
-                bf16x8 activated;
+                uint32x4 packed_output;
                 #pragma unroll
-                for (int column = 0; column < 8; ++column) {
-                    activated[column] = bf16_bits(Activation::apply(from_bf16_bits(gate_tiles[subtile][column]), from_bf16_bits(up[column]), params.activation));
+                for (int pair = 0; pair < 4; ++pair) {
+                    const float a0 = Activation::apply(from_bf16_bits(gate_tiles[subtile][pair * 2]), from_bf16_bits(up[pair * 2]), params.activation);
+                    const float a1 = Activation::apply(from_bf16_bits(gate_tiles[subtile][pair * 2 + 1]), from_bf16_bits(up[pair * 2 + 1]), params.activation);
+                    packed_output[pair] = cvt_pk_bf16_f32_pair(a0, a1);
                 }
                 if (output_buffer_fits) {
-                    const uint32x4 packed_output = __builtin_bit_cast(uint32x4, activated);
                     const uint32_t output_tile_offset = static_cast<uint32_t>(subtile) * output_m16_step;
                     asm volatile("buffer_store_dwordx4 %0,%1,%2,%3 offen offset:0\n"
                         :: "v"(packed_output), "v"(output_lane_offset), "s"(output_resource),
                            "s"(output_tile_offset) : "memory");
                 } else {
-                    *reinterpret_cast<bf16x8*>(output_tile + static_cast<int64_t>(local_row) * output_n + output_local_col) = activated;
+                    *reinterpret_cast<uint32x4*>(output_tile + static_cast<int64_t>(local_row) * output_n + output_local_col) = packed_output;
                 }
             }
         }
@@ -477,32 +481,33 @@ __device__ __forceinline__ void consumer_body(
     block_barrier();
     } else {
     #pragma unroll
-    for (int subtile = 0; subtile < kMSubtiles; ++subtile) {
+    for (int subtile = 0; subtile < kActiveM; ++subtile) {
         const int local_row = subtile * 16 + row_in_tile;
         if (local_row < valid_rows) {
             const float row_scale = scales[local_row];
-            bf16x8 result;
+            uint32x4 packed_output;
             #pragma unroll
             for (int column = 0; column < 4; ++column) {
-                result[column * 2] = bf16_bits(
-                    accumulators[subtile][0][column] *
-                    row_scale * weight_scales[column * 2]);
-                result[column * 2 + 1] = bf16_bits(
-                    accumulators[subtile][1][column] *
-                    row_scale * weight_scales[column * 2 + 1]);
+                const float v0 = accumulators[subtile][0][column] * row_scale * weight_scales[column * 2];
+                const float v1 = accumulators[subtile][1][column] * row_scale * weight_scales[column * 2 + 1];
+                packed_output[column] = cvt_pk_bf16_f32_pair(v0, v1);
             }
             if constexpr (!Activation::kIdentity) {
+                const bf16x8 tmp = __builtin_bit_cast(bf16x8, packed_output);
                 #pragma unroll
-                for (int c=0;c<8;++c) result[c]=bf16_bits(Activation::apply(from_bf16_bits(result[c]),0.0f,params.activation));
+                for (int pair = 0; pair < 4; ++pair) {
+                    const float a0 = Activation::apply(from_bf16_bits(tmp[pair * 2]), 0.0f, params.activation);
+                    const float a1 = Activation::apply(from_bf16_bits(tmp[pair * 2 + 1]), 0.0f, params.activation);
+                    packed_output[pair] = cvt_pk_bf16_f32_pair(a0, a1);
+                }
             }
             if (output_buffer_fits) {
-                const uint32x4 packed_output = __builtin_bit_cast(uint32x4, result);
                 const uint32_t output_tile_offset = static_cast<uint32_t>(subtile) * output_m16_step;
                 asm volatile("buffer_store_dwordx4 %0,%1,%2,%3 offen offset:0\n"
                     :: "v"(packed_output), "v"(output_lane_offset), "s"(output_resource),
                        "s"(output_tile_offset) : "memory");
             } else {
-                *reinterpret_cast<bf16x8*>(output_tile + static_cast<int64_t>(local_row) * output_n + output_local_col) = result;
+                *reinterpret_cast<uint32x4*>(output_tile + static_cast<int64_t>(local_row) * output_n + output_local_col) = packed_output;
             }
         }
     }
