@@ -166,6 +166,7 @@ from .paged_mqa_logits import (
     fp8_fp4_paged_sparse_mqa_logits,
     get_paged_mqa_logits_metadata,
     fp8_fp4_paged_mqa_logits,
+    fp8_paged_mqa_logits_topk,
     PAGED_MQA_LOGITS_FP4_ABI,
     PAGED_MQA_LOGITS_FP4_MAX_SCHEDULE_ROWS,
     get_paged_mqa_logits_fp4_metadata,

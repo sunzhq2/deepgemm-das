@@ -104,6 +104,7 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_fp4_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_mls.cu',
+    './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_topk_fp8.cu',
     './csrc/arch/gfx938/asm_m_grouped_fp8_gemm_nt_contiguous.cu',
     './csrc/arch/gfx938/einsum.cu',
     './csrc/arch/gfx938/fp8_gemm.cu',
@@ -794,7 +795,10 @@ class BuildReleaseExtension(BuildExtension):
                                 for flag in _get_rocm_arch_flags_for_archs(source_archs, cuda_post_cflags)
                             ]
                             source_stem = os.path.splitext(os.path.normpath(source))[0]
-                            paged_mqa_mls = source_stem.endswith('/gfx938/paged_mqa_logits/paged_mqa_logits_mls')
+                            paged_mqa_mls = (
+                                source_stem.endswith('/gfx938/paged_mqa_logits/paged_mqa_logits_mls')
+                                or source_stem.endswith('/gfx938/paged_mqa_logits/paged_mqa_logits_topk_fp8')
+                            )
                             if paged_mqa_mls or source_stem.endswith('/gfx936/paged_mqa_logits/paged_mqa_logits_fp8'):
                                 arch_flags += [
                                     '-std=c++20',

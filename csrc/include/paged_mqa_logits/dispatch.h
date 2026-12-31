@@ -56,4 +56,16 @@ torch::Tensor fp8_fp4_paged_mqa_logits(
     const torch::Tensor& block_table, const std::optional<torch::Tensor>& schedule_meta, int64_t max_context_len,
     const std::optional<torch::Tensor>& indices, bool is_prefill);
 
+torch::Tensor fp8_paged_mqa_logits_topk(
+    const torch::Tensor& q,
+    const torch::Tensor& kv_cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& context_lens,
+    const torch::Tensor& block_table,
+    int64_t topk,
+    int64_t max_context_len,
+    const std::optional<torch::Tensor>& row_starts,
+    const std::optional<torch::Tensor>& src_page_table,
+    const std::optional<torch::Tensor>& out_indices);
+
 } // namespace deepgemm

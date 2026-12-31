@@ -72,6 +72,18 @@ torch::Tensor launch_paged_mqa_logits_fp8_gfx938(
     int max_model_len,
     const std::optional<torch::Tensor>& out);
 
+torch::Tensor launch_paged_mqa_logits_topk_fp8_gfx938(
+    const torch::Tensor& q,
+    const torch::Tensor& cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& context_lens,
+    const torch::Tensor& block_table,
+    int topk,
+    int max_model_len,
+    const std::optional<torch::Tensor>& row_starts,
+    const std::optional<torch::Tensor>& src_page_table,
+    const std::optional<torch::Tensor>& out_indices);
+
 inline bool paged_mqa_logits_has_packed_fp8_pages(
     const torch::Tensor& q, const torch::Tensor& cache, const torch::Tensor& block_table) {
     const auto next_n = q.size(1);

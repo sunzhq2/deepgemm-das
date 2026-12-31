@@ -157,6 +157,32 @@ def fp8_fp4_paged_mqa_logits(
     )
 
 
+def fp8_paged_mqa_logits_topk(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    topk: int = 2048,
+    max_context_len: int = 0,
+    *,
+    row_starts: Optional[torch.Tensor] = None,
+    src_page_table: Optional[torch.Tensor] = None,
+    out_indices: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fused FP8 paged MQA logits + exact streaming TopK on gfx938.
+
+    Eliminates full [B*next_n, L] FP32 logits HBM materialization and downstream
+    TopK HBM scan. Returns int32 [B*next_n, topk] exact top-K token indices
+    (or transformed indices when src_page_table is provided), padded with -1
+    when valid_len < topk. Fully CUDA Graph safe.
+    """
+    return op.fp8_paged_mqa_logits_topk(
+        q, kv_cache, weights, context_lens, block_table, topk, max_context_len,
+        row_starts=row_starts, src_page_table=src_page_table, out_indices=out_indices,
+    )
+
+
 PAGED_MQA_LOGITS_FP4_ABI = int(getattr(op, "PAGED_MQA_LOGITS_FP4_ABI", 0))
 PAGED_MQA_LOGITS_FP4_PAIR_MIN_REQUESTS = int(
     getattr(op, "PAGED_MQA_LOGITS_FP4_PAIR_MIN_REQUESTS", 8)

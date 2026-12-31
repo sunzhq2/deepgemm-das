@@ -295,6 +295,12 @@
         py::arg("q"), py::arg("kv_cache"), py::arg("weights"), py::arg("context_lens"), py::arg("block_table"), \
         py::arg("schedule_meta"), py::arg("max_context_len"), py::arg("indices") = std::nullopt, \
         py::kw_only(), py::arg("is_prefill") = false); \
+    m.def("fp8_paged_mqa_logits_topk", &deepgemm::fp8_paged_mqa_logits_topk, \
+        "Fused FP8 paged MQA logits + exact streaming TopK (gfx938)", \
+        py::arg("q"), py::arg("kv_cache"), py::arg("weights"), py::arg("context_lens"), py::arg("block_table"), \
+        py::arg("topk") = 2048, py::arg("max_context_len") = 0, \
+        py::kw_only(), py::arg("row_starts") = std::nullopt, \
+        py::arg("src_page_table") = std::nullopt, py::arg("out_indices") = std::nullopt); \
     m.attr("PAGED_MQA_LOGITS_FP4_ABI") = deepgemm::kPagedMqaLogitsFp4Abi; \
     m.attr("PAGED_MQA_LOGITS_FP4_PAIR_MIN_REQUESTS") = deepgemm::kPagedMqaLogitsFp4PairMinRequests; \
     m.attr("PAGED_MQA_LOGITS_FP4_MAX_SCHEDULE_ROWS") = deepgemm::kPagedMqaLogitsFp4MaxScheduleRows; \

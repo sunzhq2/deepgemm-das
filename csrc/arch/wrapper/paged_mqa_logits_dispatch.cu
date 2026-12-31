@@ -504,4 +504,85 @@ torch::Tensor fp8_fp4_paged_mqa_logits(
                                  is_prefill);
 }
 
+torch::Tensor fp8_paged_mqa_logits_topk(
+    const torch::Tensor& q,
+    const torch::Tensor& kv_cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& context_lens,
+    const torch::Tensor& block_table,
+    int64_t topk,
+    int64_t max_context_len,
+    const std::optional<torch::Tensor>& row_starts,
+    const std::optional<torch::Tensor>& src_page_table,
+    const std::optional<torch::Tensor>& out_indices) {
+    TORCH_CHECK(q.is_cuda() && q.dim() == 4 && q.size(0) > 0 && q.size(1) > 0 && q.size(3) == 128,
+                "fp8_paged_mqa_logits_topk: q must be GPU [B,next_n,H,128] with B>0, next_n>0");
+    TORCH_CHECK(q.scalar_type() == at::ScalarType::Float8_e4m3fn,
+                "fp8_paged_mqa_logits_topk: q must be float8_e4m3fn");
+    const int64_t batch = q.size(0), next_n = q.size(1), heads = q.size(2);
+    const int64_t total_rows = batch * next_n;
+    TORCH_CHECK(batch <= 65535 && total_rows <= 65535 && q.numel() <= INT_MAX &&
+                    is_one_of(heads, {8, 16, 32, 64}),
+                "fp8_paged_mqa_logits_topk: invalid batch, next_n, or head count");
+    TORCH_CHECK(topk >= 1 && topk <= 2048,
+                "fp8_paged_mqa_logits_topk: topk must be in [1, 2048], got ", topk);
+    TORCH_CHECK(max_context_len >= 0 && max_context_len <= INT_MAX,
+                "fp8_paged_mqa_logits_topk: max_context_len must be in [0, INT_MAX]");
+    TORCH_CHECK(kv_cache.dim() == 4 && kv_cache.size(0) > 0 && kv_cache.size(2) == 1 &&
+                    kv_cache.scalar_type() == at::kByte && kv_cache.size(3) == 132 &&
+                    is_one_of(kv_cache.size(1), {32, 64}),
+                "fp8_paged_mqa_logits_topk: kv_cache must be uint8 [P,32|64,1,132]");
+    TORCH_CHECK(weights.dim() == 2 && weights.size(0) == total_rows && weights.size(1) == heads &&
+                    weights.scalar_type() == at::kFloat,
+                "fp8_paged_mqa_logits_topk: weights must be float32 [B*next_n,H]");
+    TORCH_CHECK(((context_lens.dim() == 1 && context_lens.size(0) == batch) ||
+                 (context_lens.dim() == 2 && context_lens.size(0) == batch && context_lens.size(1) == next_n)) &&
+                    context_lens.scalar_type() == at::kInt,
+                "fp8_paged_mqa_logits_topk: context_lens must be int32 [B] or [B,next_n]");
+    TORCH_CHECK(block_table.dim() == 2 && block_table.size(0) == batch && block_table.size(1) > 0 &&
+                    block_table.size(1) <= INT_MAX && block_table.scalar_type() == at::kInt,
+                "fp8_paged_mqa_logits_topk: block_table must be int32 [B,T]");
+    for (const auto& tensor : {q, kv_cache, weights, context_lens, block_table}) {
+        TORCH_CHECK(tensor.is_cuda() && tensor.device() == q.device() && !tensor.requires_grad(),
+                    "fp8_paged_mqa_logits_topk: all inputs must be inference tensors on Q's GPU");
+    }
+    TORCH_CHECK(q.is_contiguous() && weights.is_contiguous() && context_lens.is_contiguous(),
+                "fp8_paged_mqa_logits_topk: q, weights, and context_lens must be contiguous");
+    TORCH_CHECK(kv_cache.stride(3) == 1 && kv_cache.stride(2) == 132 && kv_cache.stride(1) == 132 &&
+                    kv_cache.stride(0) % sizeof(float) == 0 && block_table.stride(1) == 1,
+                "fp8_paged_mqa_logits_topk: unsupported kv_cache or block_table strides");
+    if (row_starts) {
+        TORCH_CHECK(row_starts->is_cuda() && row_starts->device() == q.device() &&
+                        row_starts->scalar_type() == at::kInt && row_starts->is_contiguous() &&
+                        row_starts->dim() == 1 && row_starts->size(0) == total_rows,
+                    "fp8_paged_mqa_logits_topk: row_starts must be contiguous GPU int32 [B*next_n]");
+    }
+    if (src_page_table) {
+        TORCH_CHECK(src_page_table->is_cuda() && src_page_table->device() == q.device() &&
+                        src_page_table->scalar_type() == at::kInt && src_page_table->dim() == 2 &&
+                        (src_page_table->size(0) == batch || src_page_table->size(0) == total_rows) &&
+                        src_page_table->size(1) <= INT_MAX && src_page_table->stride(1) == 1,
+                    "fp8_paged_mqa_logits_topk: src_page_table must be GPU int32 [B|B*next_n, cols] with stride(-1)==1");
+    }
+    if (out_indices) {
+        TORCH_CHECK(out_indices->is_cuda() && out_indices->device() == q.device() &&
+                        out_indices->scalar_type() == at::kInt && out_indices->is_contiguous() &&
+                        out_indices->dim() == 2 && out_indices->size(0) == total_rows &&
+                        out_indices->size(1) == topk,
+                    "fp8_paged_mqa_logits_topk: out_indices must be contiguous GPU int32 [B*next_n, topk]");
+    }
+
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(device_of(q));
+    const auto& device = get_device_info(q.get_device());
+    TORCH_CHECK(device.gfx938, "fp8_paged_mqa_logits_topk requires gfx938");
+#ifdef DEEPGEMM_ENABLE_GFX938
+    return launch_paged_mqa_logits_topk_fp8_gfx938(
+        q, kv_cache, weights, context_lens, block_table,
+        static_cast<int>(topk), static_cast<int>(max_context_len),
+        row_starts, src_page_table, out_indices);
+#else
+    ::deepgemm::arch::unsupported("fp8_paged_mqa_logits_topk gfx938");
+#endif
+}
+
 } // namespace deepgemm
